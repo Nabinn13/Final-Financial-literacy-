@@ -1,0 +1,665 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Financial Literacy and Personal Finance Management Platform for UK Citizens.
+  VPC networking, private Lambda, API Gateway, DynamoDB and GitHub OIDC deployment.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: development
+    AllowedValues: [development, production]
+    Description: Deployment environment name
+
+  NatGatewayMode:
+    Type: String
+    Default: None
+    AllowedValues: [None, Single, PerAZ]
+    Description: NAT option. None is recommended for low-cost Academy deployment.
+
+  GitHubRepository:
+    Type: String
+    Description: GitHub repository in owner/repository format (e.g. myuser/financial-literacy-platform)
+
+Conditions:
+  CreateNatGateway: !Not [!Equals [!Ref NatGatewayMode, None]]
+  CreateNatGatewayB: !Equals [!Ref NatGatewayMode, PerAZ]
+
+Resources:
+
+  # ---------------- VPC AND NETWORKING ----------------
+
+  ProjectVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-FinancialLiteracyVPC'
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-FinancialLiteracyIGW'
+
+  AttachInternetGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref ProjectVPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ProjectVPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-FinancialLiteracy-Public-A'
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ProjectVPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-FinancialLiteracy-Public-B'
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ProjectVPC
+      CidrBlock: 10.0.11.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-FinancialLiteracy-Private-A'
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ProjectVPC
+      CidrBlock: 10.0.12.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-FinancialLiteracy-Private-B'
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref ProjectVPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-FinancialLiteracy-Public-RT'
+
+  PublicInternetRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachInternetGateway
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetARouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnetBRouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  PrivateRouteTableA:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref ProjectVPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-FinancialLiteracy-Private-RT-A'
+
+  PrivateRouteTableB:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref ProjectVPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-FinancialLiteracy-Private-RT-B'
+
+  PrivateSubnetARouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTableA
+
+  PrivateSubnetBRouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTableB
+
+  # Optional NAT gateways. NAT is disabled by default to reduce Academy costs.
+  NATGatewayEIPA:
+    Type: AWS::EC2::EIP
+    Condition: CreateNatGateway
+    DependsOn: AttachInternetGateway
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-NAT-EIP-A'
+
+  NATGatewayA:
+    Type: AWS::EC2::NatGateway
+    Condition: CreateNatGateway
+    DependsOn: PublicInternetRoute
+    Properties:
+      AllocationId: !GetAtt NATGatewayEIPA.AllocationId
+      SubnetId: !Ref PublicSubnetA
+      ConnectivityType: public
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-NAT-A'
+
+  NATGatewayEIPB:
+    Type: AWS::EC2::EIP
+    Condition: CreateNatGatewayB
+    DependsOn: AttachInternetGateway
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-NAT-EIP-B'
+
+  NATGatewayB:
+    Type: AWS::EC2::NatGateway
+    Condition: CreateNatGatewayB
+    DependsOn: PublicInternetRoute
+    Properties:
+      AllocationId: !GetAtt NATGatewayEIPB.AllocationId
+      SubnetId: !Ref PublicSubnetB
+      ConnectivityType: public
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-NAT-B'
+
+  PrivateInternetRouteA:
+    Type: AWS::EC2::Route
+    Condition: CreateNatGateway
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableA
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NATGatewayA
+
+  PrivateInternetRouteB:
+    Type: AWS::EC2::Route
+    Condition: CreateNatGateway
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableB
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !If [CreateNatGatewayB, !Ref NATGatewayB, !Ref NATGatewayA]
+
+  # Gateway endpoint gives private subnet Lambda access to DynamoDB without NAT.
+  DynamoDBGatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref ProjectVPC
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.dynamodb
+      VpcEndpointType: Gateway
+      RouteTableIds:
+        - !Ref PrivateRouteTableA
+        - !Ref PrivateRouteTableB
+
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for Financial Literacy Lambda functions
+      VpcId: !Ref ProjectVPC
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-FinancialLiteracy-Lambda-SG'
+
+
+  CloudWatchLogsEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTPS access from Lambda to CloudWatch Logs interface endpoint
+      VpcId: !Ref ProjectVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref LambdaSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-CloudWatchLogs-Endpoint-SG'
+
+  CloudWatchLogsInterfaceEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref ProjectVPC
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.logs
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - !Ref PrivateSubnetA
+        - !Ref PrivateSubnetB
+      SecurityGroupIds:
+        - !Ref CloudWatchLogsEndpointSecurityGroup
+
+  # ---------------- DATABASE ----------------
+
+  TransactionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${EnvironmentName}-FinancialLiteracyTransactions'
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: transactionId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: transactionId
+          KeyType: RANGE
+      Tags:
+        - Key: Project
+          Value: FinancialLiteracyPlatform
+
+  # ---------------- LAMBDA IAM ROLE ----------------
+
+  FinancialLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${EnvironmentName}-FinancialLiteracyLambdaExecutionRole'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: FinancialLiteracyDynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:Query
+                Resource: !GetAtt TransactionsTable.Arn
+
+  # ---------------- LAMBDA FUNCTION ----------------
+
+  FinancialLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${EnvironmentName}-FinancialLiteracyTransactionsAPI'
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Role: !GetAtt FinancialLambdaRole.Arn
+      Timeout: 15
+      MemorySize: 256
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+        SubnetIds:
+          - !Ref PrivateSubnetA
+          - !Ref PrivateSubnetB
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref TransactionsTable
+      Code:
+        ZipFile: |
+          const { randomUUID } = require("crypto");
+          const { DynamoDBClient, PutItemCommand, QueryCommand } = require("@aws-sdk/client-dynamodb");
+
+          const db = new DynamoDBClient({});
+          const TABLE = process.env.TABLE_NAME;
+
+          const headers = {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Headers": "Content-Type,Authorization",
+            "Access-Control-Allow-Methods": "GET,POST,OPTIONS"
+          };
+
+          const reply = (statusCode, body) => ({
+            statusCode,
+            headers,
+            body: JSON.stringify(body)
+          });
+
+          const decodeItem = (item = {}) => {
+            const out = {};
+            for (const [key, value] of Object.entries(item)) {
+              if (value.S !== undefined) out[key] = value.S;
+              else if (value.N !== undefined) out[key] = Number(value.N);
+              else if (value.BOOL !== undefined) out[key] = value.BOOL;
+              else if (value.NULL !== true) out[key] = value;
+            }
+            return out;
+          };
+
+          exports.handler = async (event) => {
+            const method = event.httpMethod;
+
+            if (method === "OPTIONS") return reply(200, { message: "CORS OK" });
+
+            if (method === "GET") {
+              const userId = event.queryStringParameters?.userId;
+              if (!userId) return reply(400, { error: "userId is required" });
+
+              const result = await db.send(new QueryCommand({
+                TableName: TABLE,
+                KeyConditionExpression: "userId = :uid",
+                ExpressionAttributeValues: { ":uid": { S: userId } }
+              }));
+
+              return reply(200, { transactions: (result.Items || []).map(decodeItem) });
+            }
+
+            if (method === "POST") {
+              let body;
+              try {
+                body = JSON.parse(event.body || "{}");
+              } catch {
+                return reply(400, { error: "Invalid JSON request body" });
+              }
+
+              for (const field of ["userId", "amount", "type", "category"]) {
+                if (body[field] === undefined || body[field] === null || body[field] === "") {
+                  return reply(400, { error: `Missing field: ${field}` });
+                }
+              }
+
+              const amount = Number(body.amount);
+              if (!Number.isFinite(amount) || amount <= 0) {
+                return reply(400, { error: "amount must be a positive number" });
+              }
+              if (!["income", "expense"].includes(body.type)) {
+                return reply(400, { error: "type must be income or expense" });
+              }
+
+              const item = {
+                userId: { S: String(body.userId) },
+                transactionId: { S: randomUUID() },
+                amount: { N: String(amount) },
+                type: { S: String(body.type) },
+                category: { S: String(body.category) },
+                description: { S: String(body.description || "") },
+                date: { S: String(body.date || new Date().toISOString()) }
+              };
+
+              await db.send(new PutItemCommand({ TableName: TABLE, Item: item }));
+              return reply(201, { message: "Transaction created", transaction: decodeItem(item) });
+            }
+
+            return reply(405, { error: "Method not allowed" });
+          };
+
+  # ---------------- API GATEWAY ----------------
+
+  FinancialApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: FinancialLiteracyRESTAPI
+      Description: API for financial transactions
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+
+  TransactionsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref FinancialApi
+      ParentId: !GetAtt FinancialApi.RootResourceId
+      PathPart: transactions
+
+  TransactionsGET:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref FinancialApi
+      ResourceId: !Ref TransactionsResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FinancialLambda.Arn}/invocations
+
+  TransactionsPOST:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref FinancialApi
+      ResourceId: !Ref TransactionsResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FinancialLambda.Arn}/invocations
+
+  TransactionsOPTIONS:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref FinancialApi
+      ResourceId: !Ref TransactionsResource
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+              method.response.header.Access-Control-Allow-Methods: "'GET,POST,OPTIONS'"
+            ResponseTemplates:
+              application/json: '{}'
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Origin: true
+            method.response.header.Access-Control-Allow-Headers: true
+            method.response.header.Access-Control-Allow-Methods: true
+
+  LambdaApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref FinancialLambda
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${FinancialApi}/*/*/transactions
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - TransactionsGET
+      - TransactionsPOST
+      - TransactionsOPTIONS
+    Properties:
+      RestApiId: !Ref FinancialApi
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      StageName: Prod
+      RestApiId: !Ref FinancialApi
+      DeploymentId: !Ref ApiDeployment
+
+  # ---------------- PRIVATE S3 BUCKET FOR PROJECT FILES ----------------
+
+  ProjectStorageBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      Tags:
+        - Key: Project
+          Value: FinancialLiteracyPlatform
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  # ---------------- GITHUB OIDC FOR CI/CD ----------------
+
+  GitHubOIDCProvider:
+    Type: AWS::IAM::OIDCProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+
+  GitHubDeploymentRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${EnvironmentName}-FinancialLiteracyGitHubDeploymentRole'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref GitHubOIDCProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubRepository}:ref:refs/heads/main
+      Policies:
+        - PolicyName: ProjectDeploymentPermissions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudformation:CreateStack
+                  - cloudformation:UpdateStack
+                  - cloudformation:DeleteStack
+                  - cloudformation:DescribeStacks
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:DescribeStackResources
+                  - cloudformation:GetTemplate
+                  - cloudformation:ValidateTemplate
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:DeleteChangeSet
+                  - cloudformation:ListStackResources
+                  - cloudformation:ListStacks
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - s3:CreateBucket
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:DeleteObject
+                  - s3:GetBucketLocation
+                  - s3:PutBucketVersioning
+                  - s3:PutBucketEncryption
+                  - s3:PutBucketPublicAccessBlock
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ec2:*
+                  - lambda:*
+                  - apigateway:*
+                  - dynamodb:*
+                  - iam:*
+                  - logs:*
+                  - s3:*
+                Resource: '*'
+
+Outputs:
+
+  VPCId:
+    Description: VPC ID
+    Value: !Ref ProjectVPC
+    Export:
+      Name: !Sub '${EnvironmentName}-FinancialLiteracy-VPCId'
+
+  PublicSubnetIds:
+    Description: Public subnet IDs
+    Value: !Join [',', [!Ref PublicSubnetA, !Ref PublicSubnetB]]
+
+  PrivateSubnetIds:
+    Description: Private subnet IDs for Lambda
+    Value: !Join [',', [!Ref PrivateSubnetA, !Ref PrivateSubnetB]]
+
+  LambdaSecurityGroupId:
+    Description: Lambda security group ID
+    Value: !Ref LambdaSecurityGroup
+
+  DynamoDBTableName:
+    Description: DynamoDB table
+    Value: !Ref TransactionsTable
+
+  LambdaFunctionName:
+    Description: Lambda function name
+    Value: !Ref FinancialLambda
+
+  APIEndpoint:
+    Description: API Gateway base URL
+    Value: !Sub https://${FinancialApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/
+
+  TransactionsEndpoint:
+    Description: Transactions API endpoint
+    Value: !Sub https://${FinancialApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/transactions
+
+  GitHubDeploymentRoleArn:
+    Description: Configure this ARN as GitHub Actions AWS_ROLE_ARN secret
+    Value: !GetAtt GitHubDeploymentRole.Arn
+
+  S3BucketName:
+    Description: Private project storage bucket
+    Value: !Ref ProjectStorageBucket
+
+  Environment:
+    Description: Selected deployment environment
+    Value: !Ref EnvironmentName
+
+  NATGatewayAId:
+    Condition: CreateNatGateway
+    Description: NAT Gateway A (only when NAT is enabled)
+    Value: !Ref NATGatewayA
+
+  NATGatewayBId:
+    Condition: CreateNatGatewayB
+    Description: NAT Gateway B (only in PerAZ mode)
+    Value: !Ref NATGatewayB
